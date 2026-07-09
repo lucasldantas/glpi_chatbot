@@ -218,8 +218,11 @@ export async function resumeAtCsat(phone: string): Promise<void> {
   if (!session) return;
 
   if (!config.csat.enabled) {
-    session.mode = 'BOT';
-    await sessionStore.saveSession(phone, session);
+    // Atendimento já terminou aqui (handoff resolvido) — apaga a sessão em vez
+    // de só voltar pro modo BOT, senão o typebotSessionId antigo fica retido e
+    // o idle-sweep interpreta como "parado no meio do fluxo" (ver
+    // handleCsatReply, mesmo motivo).
+    await sessionStore.deleteSession(phone);
     return;
   }
 
@@ -263,6 +266,10 @@ async function handleCsatReply(phone: string, text: string, session: BridgeSessi
     }
   }
 
-  session.mode = 'BOT';
-  await sessionStore.saveSession(phone, session);
+  // Atendimento terminou aqui — apaga a sessão em vez de só voltar pro modo
+  // BOT: se o typebotSessionId antigo ficasse retido, o idle-sweep
+  // interpretaria essa conversa encerrada como "parada no meio do fluxo" e
+  // dispararia os avisos de inatividade sem motivo (ver session/idle-sweep.ts).
+  // Próxima mensagem do usuário começa 100% do zero, como esperado.
+  await sessionStore.deleteSession(phone);
 }
