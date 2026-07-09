@@ -1,0 +1,338 @@
+services:
+  # ─── Banco de dados compartilhado (Evolution, Chatwoot e Typebot) ───────────
+  postgres:
+    # pgvector/pgvector (em vez de postgres:15-alpine puro) — exigido pelo
+    # Chatwoot a partir da v4.0.0 (extensão pgvector para os recursos de IA
+    # deles). "Drop-in replacement" oficial, funciona com os dados existentes
+    # (mesma versão major do Postgres, 15). NÃO existe variante alpine desse
+    # pacote — só Debian (bookworm/trixie); usamos bookworm (estável).
+    image: pgvector/pgvector:pg15-bookworm
+    container_name: glpi-bot-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_USER: postgres
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - bot-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Redis (sessões da ponte + cache Evolution API + Chatwoot) ──────────────
+  redis:
+    image: redis:7-alpine
+    container_name: glpi-bot-redis
+    restart: unless-stopped
+    command: redis-server --requirepass ${REDIS_PASSWORD}
+    volumes:
+      - redis_data:/data
+    networks:
+      - bot-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Evolution API — SOMENTE ambiente de testes/homologação ─────────────────
+  # Não sobe em produção (perfil "testing"). Em produção, WHATSAPP_PROVIDER=meta
+  # e não existe container equivalente — a Meta Cloud API é 100% SaaS.
+  # Rodar com: docker compose --profile testing up -d
+  evolution-api:
+    profiles: ["testing"]
+    build:
+      context: ./evolution-api-src
+      dockerfile: Dockerfile
+    container_name: evolution-api
+    restart: unless-stopped
+    ports:
+      - "${EVOLUTION_HOST_PORT:-8080}:8080"
+    environment:
+      SERVER_TYPE: http
+      SERVER_PORT: 8080
+      SERVER_URL: http://localhost:${EVOLUTION_HOST_PORT:-8080}
+
+      DATABASE_ENABLED: "true"
+      DATABASE_PROVIDER: postgresql
+      DATABASE_CONNECTION_URI: postgresql://evolution:${EVOLUTION_DB_PASSWORD}@postgres:5432/evolutiondb
+      DATABASE_CONNECTION_CLIENT_NAME: evolution_exchange
+      DATABASE_SAVE_DATA_INSTANCE: "true"
+      DATABASE_SAVE_DATA_NEW_MESSAGE: "true"
+      DATABASE_SAVE_DATA_MESSAGE_UPDATE: "true"
+      DATABASE_SAVE_DATA_CONTACTS: "true"
+      DATABASE_SAVE_DATA_CHATS: "true"
+
+      CACHE_REDIS_ENABLED: "true"
+      CACHE_REDIS_URI: redis://:${REDIS_PASSWORD_ENCODED}@redis:6379/1
+      CACHE_REDIS_PREFIX_KEY: evolution
+      CACHE_REDIS_SAVE_INSTANCES: "false"
+      CACHE_LOCAL_ENABLED: "false"
+
+      AUTHENTICATION_TYPE: apikey
+      AUTHENTICATION_API_KEY: ${EVOLUTION_API_KEY}
+      AUTHENTICATION_EXPOSE_IN_FETCH_INSTANCES: "true"
+
+      # Webhook global -> backend de integração (rota única /webhook/whatsapp)
+      WEBHOOK_GLOBAL_URL: http://backend:3000/webhook/whatsapp
+      WEBHOOK_GLOBAL_ENABLED: "true"
+      WEBHOOK_GLOBAL_WEBHOOK_BY_EVENTS: "false"
+      WEBHOOK_EVENTS_APPLICATION_STARTUP: "false"
+      WEBHOOK_EVENTS_QRCODE_UPDATED: "true"
+      WEBHOOK_EVENTS_MESSAGES_UPSERT: "true"
+      WEBHOOK_EVENTS_MESSAGES_UPDATE: "true"
+      WEBHOOK_EVENTS_CONNECTION_UPDATE: "true"
+
+      DEL_INSTANCE: "false"
+      LANGUAGE: pt-BR
+    volumes:
+      - evolution_data:/evolution/instances
+    networks:
+      - bot-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ─── Chatwoot — atendimento humano (ambos os provedores WhatsApp) ───────────
+  chatwoot-web:
+    build:
+      context: ./chatwoot
+      dockerfile: Dockerfile
+    image: chatbot-chatwoot:local
+    container_name: chatwoot-web
+    restart: unless-stopped
+    ports:
+      - "3001:3000"
+    environment:
+      SECRET_KEY_BASE: ${CHATWOOT_SECRET_KEY}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USERNAME: chatwoot
+      POSTGRES_PASSWORD: ${CHATWOOT_DB_PASSWORD}
+      POSTGRES_DB: chatwoot_production
+      REDIS_URL: redis://:${REDIS_PASSWORD_ENCODED}@redis:6379/2
+      FRONTEND_URL: ${CHATWOOT_FRONTEND_URL}
+      DEFAULT_LOCALE: pt_BR
+      FORCE_SSL: "false"
+      ENABLE_ACCOUNT_SIGNUP: "false"
+      RAILS_ENV: production
+      NODE_ENV: production
+      BUNDLE_PATH: /gems
+      GEM_HOME: /gems
+      # error: silencia avisos benignos e cosméticos do próprio Chatwoot core
+      # (ex: depreciação legada da gem ruby_llm) sem mudar nenhum comportamento.
+      # Suba pra "info" temporariamente se precisar depurar requisições/webhooks.
+      LOG_LEVEL: ${CHATWOOT_LOG_LEVEL:-error}
+    entrypoint: docker/entrypoints/rails.sh
+    command: ["bundle", "exec", "rails", "s", "-p", "3000", "-b", "0.0.0.0"]
+    volumes:
+      - chatwoot_storage:/app/storage
+    networks:
+      - bot-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  chatwoot-worker:
+    # Mesma imagem do chatwoot-web — precisa da própria seção "build" aqui
+    # também, senão o Docker Compose acha que precisa fazer PULL dessa tag
+    # de um registro remoto (ela não existe em lugar nenhum, só é construída
+    # localmente), e falha com "pull access denied" numa instalação do zero.
+    build:
+      context: ./chatwoot
+      dockerfile: Dockerfile
+    image: chatbot-chatwoot:local
+    container_name: chatwoot-worker
+    restart: unless-stopped
+    environment:
+      SECRET_KEY_BASE: ${CHATWOOT_SECRET_KEY}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USERNAME: chatwoot
+      POSTGRES_PASSWORD: ${CHATWOOT_DB_PASSWORD}
+      POSTGRES_DB: chatwoot_production
+      REDIS_URL: redis://:${REDIS_PASSWORD_ENCODED}@redis:6379/2
+      FRONTEND_URL: ${CHATWOOT_FRONTEND_URL}
+      RAILS_ENV: production
+      NODE_ENV: production
+      BUNDLE_PATH: /gems
+      GEM_HOME: /gems
+      LOG_LEVEL: ${CHATWOOT_LOG_LEVEL:-error}
+    entrypoint: docker/entrypoints/rails.sh
+    command: ["bundle", "exec", "sidekiq", "-C", "config/sidekiq.yml"]
+    volumes:
+      - chatwoot_storage:/app/storage
+    networks:
+      - bot-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ─── Maildev — SOMENTE ambiente de testes/homologação ───────────────────────
+  # Capturador de e-mail local: dá ao Typebot Builder um SMTP funcional para o
+  # login por magic link, sem precisar de credenciais de e-mail reais. Os
+  # e-mails "enviados" ficam visíveis em http://localhost:1080. Em produção,
+  # troque SMTP_* por um servidor de e-mail real (ver .env.production.example).
+  maildev:
+    profiles: ["testing"]
+    image: maildev/maildev
+    container_name: maildev
+    restart: unless-stopped
+    ports:
+      - "1080:1080"
+    networks:
+      - bot-network
+
+  # ─── Typebot — motor de conversa (builder + viewer, self-hosted) ────────────
+  # Imagens e variáveis conforme https://docs.typebot.io/self-hosting no
+  # momento em que este projeto foi criado. CONFIRA a documentação oficial
+  # antes do primeiro deploy — o Typebot muda envs/versões com frequência.
+  typebot-builder:
+    image: baptistearno/typebot-builder:latest
+    container_name: typebot-builder
+    restart: unless-stopped
+    ports:
+      - "8081:3000"
+    environment:
+      DATABASE_URL: postgresql://typebot:${TYPEBOT_DB_PASSWORD}@postgres:5432/typebot
+      ENCRYPTION_SECRET: ${TYPEBOT_ENCRYPTION_SECRET}
+      NEXTAUTH_URL: ${TYPEBOT_BUILDER_URL}
+      NEXT_PUBLIC_VIEWER_URL: ${TYPEBOT_VIEWER_URL}
+      ADMIN_EMAIL: ${TYPEBOT_ADMIN_EMAIL}
+      DISABLE_SIGNUP: ${TYPEBOT_DISABLE_SIGNUP:-false}
+      # Login por magic link via Maildev (só testes — ver serviço acima).
+      # Em produção, aponte para um SMTP real via TYPEBOT_SMTP_* no .env.
+      SMTP_HOST: ${TYPEBOT_SMTP_HOST:-maildev}
+      SMTP_PORT: ${TYPEBOT_SMTP_PORT:-1025}
+      SMTP_USERNAME: ${TYPEBOT_SMTP_USERNAME:-dev@localhost}
+      SMTP_PASSWORD: ${TYPEBOT_SMTP_PASSWORD:-dev}
+      SMTP_FROM: ${TYPEBOT_SMTP_FROM:-Typebot <no-reply@localhost>}
+      SMTP_SECURE: "false"
+      NEXT_PUBLIC_SMTP_FROM: ${TYPEBOT_SMTP_FROM:-Typebot <no-reply@localhost>}
+      # O Typebot bloqueia por padrão requisições de blocos HTTP/Webhook para
+      # faixas de IP privadas (proteção SSRF) — a rede interna do Docker cai
+      # nessa faixa, então "backend" precisa estar na allowlist para os
+      # blocos HTTP Request do fluxo conseguirem chamar nosso backend.
+      SSRF_ALLOWED_HOSTS: backend
+    networks:
+      - bot-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  typebot-viewer:
+    image: baptistearno/typebot-viewer:latest
+    container_name: typebot-viewer
+    restart: unless-stopped
+    ports:
+      - "8082:3000"
+    environment:
+      DATABASE_URL: postgresql://typebot:${TYPEBOT_DB_PASSWORD}@postgres:5432/typebot
+      ENCRYPTION_SECRET: ${TYPEBOT_ENCRYPTION_SECRET}
+      NEXTAUTH_URL: ${TYPEBOT_BUILDER_URL}
+      NEXT_PUBLIC_VIEWER_URL: ${TYPEBOT_VIEWER_URL}
+      SSRF_ALLOWED_HOSTS: backend
+    networks:
+      - bot-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ─── Backend de integração (bridge WhatsApp<->Typebot + API GLPI/Chatwoot)
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: glpi-bot-backend
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: 3000
+      NODE_ENV: production
+      REDIS_URL: redis://:${REDIS_PASSWORD_ENCODED}@redis:6379/0
+      SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-3600}
+
+      # Provedor WhatsApp ativo — única variável que muda entre .env.testing e .env.production
+      WHATSAPP_PROVIDER: ${WHATSAPP_PROVIDER:-evolution}
+
+      # Evolution API (testes/homologação)
+      EVOLUTION_URL: http://evolution-api:8080
+      EVOLUTION_API_KEY: ${EVOLUTION_API_KEY:-}
+      EVOLUTION_INSTANCE: ${EVOLUTION_INSTANCE:-}
+
+      # Meta Cloud API (produção)
+      META_GRAPH_API_VERSION: ${META_GRAPH_API_VERSION:-v21.0}
+      META_PHONE_NUMBER_ID: ${META_PHONE_NUMBER_ID:-}
+      META_WABA_ID: ${META_WABA_ID:-}
+      META_ACCESS_TOKEN: ${META_ACCESS_TOKEN:-}
+      META_VERIFY_TOKEN: ${META_VERIFY_TOKEN:-}
+      META_APP_SECRET: ${META_APP_SECRET:-}
+      META_WELCOME_TEMPLATE_NAME: ${META_WELCOME_TEMPLATE_NAME:-boas_vindas_suporte}
+      META_WELCOME_TEMPLATE_LANGUAGE: ${META_WELCOME_TEMPLATE_LANGUAGE:-pt_BR}
+
+      # GLPI
+      GLPI_URL: ${GLPI_URL}
+      GLPI_APP_TOKEN: ${GLPI_APP_TOKEN}
+      GLPI_USER_TOKEN: ${GLPI_USER_TOKEN}
+
+      # Chatwoot (API + acesso direto ao banco, só para submeter CSAT ao relatório nativo)
+      CHATWOOT_DB_HOST: postgres
+      CHATWOOT_DB_USER: chatwoot
+      CHATWOOT_DB_PASSWORD: ${CHATWOOT_DB_PASSWORD}
+      CHATWOOT_DB_NAME: chatwoot_production
+      CHATWOOT_URL: http://chatwoot-web:3000
+      CHATWOOT_API_TOKEN: ${CHATWOOT_API_TOKEN}
+      CHATWOOT_ACCOUNT_ID: ${CHATWOOT_ACCOUNT_ID}
+      CHATWOOT_INBOX_ID: ${CHATWOOT_INBOX_ID}
+      CHATWOOT_WEBHOOK_SECRET: ${CHATWOOT_WEBHOOK_SECRET}
+
+      # Typebot
+      TYPEBOT_VIEWER_URL: http://typebot-viewer:3000
+      TYPEBOT_MAIN_ID: ${TYPEBOT_MAIN_ID}
+
+      # Identidade do Bot (usadas como prefilledVariables no Typebot)
+      BOT_COMPANY_NAME: ${BOT_COMPANY_NAME:-}
+      BOT_NAME: ${BOT_NAME:-Assistente}
+      BOT_SUPPORT_TEAM: ${BOT_SUPPORT_TEAM:-Suporte TI}
+
+      # Pesquisa de satisfação (CSAT) pós-handoff — ver bridge/typebot-bridge.ts
+      CSAT_ENABLED: ${CSAT_ENABLED:-true}
+
+      # Avisos de inatividade — ver session/idle-sweep.ts
+      IDLE_NUDGE_ENABLED: ${IDLE_NUDGE_ENABLED:-true}
+      IDLE_NUDGE_1_MINUTES: ${IDLE_NUDGE_1_MINUTES:-10}
+      IDLE_NUDGE_2_MINUTES: ${IDLE_NUDGE_2_MINUTES:-20}
+      IDLE_CLOSE_MINUTES: ${IDLE_CLOSE_MINUTES:-30}
+    networks:
+      bot-network:
+        # Apelido com ponto — alguns formulários (ex: webhook do Chatwoot)
+        # validam a URL exigindo um hostname "tipo domínio" e rejeitam
+        # "backend" sozinho. Resolve igual dentro da rede docker.
+        aliases:
+          - backend.internal
+    depends_on:
+      redis:
+        condition: service_healthy
+      typebot-viewer:
+        condition: service_started
+
+volumes:
+  postgres_data:
+  redis_data:
+  evolution_data:
+  chatwoot_storage:
+
+networks:
+  bot-network:
+    driver: bridge

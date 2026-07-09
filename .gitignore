@@ -1,0 +1,12 @@
+.env
+.env.testing
+.env.production
+.env.bak.*
+scripts/init-db.sql
+evolution-api-src/
+node_modules/
+backend/dist/
+backend/node_modules/
+*.log
+backups/
+__pycache__/

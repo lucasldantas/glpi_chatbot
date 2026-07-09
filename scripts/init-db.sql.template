@@ -1,0 +1,14 @@
+-- Gerado a partir deste template por scripts/generate-init-db.sh — não edite
+-- scripts/init-db.sql diretamente, edite este arquivo e rode o script de novo.
+
+CREATE USER evolution WITH PASSWORD '${EVOLUTION_DB_PASSWORD}';
+CREATE DATABASE evolutiondb OWNER evolution;
+GRANT ALL PRIVILEGES ON DATABASE evolutiondb TO evolution;
+
+CREATE USER chatwoot WITH PASSWORD '${CHATWOOT_DB_PASSWORD}';
+CREATE DATABASE chatwoot_production OWNER chatwoot;
+GRANT ALL PRIVILEGES ON DATABASE chatwoot_production TO chatwoot;
+
+CREATE USER typebot WITH PASSWORD '${TYPEBOT_DB_PASSWORD}';
+CREATE DATABASE typebot OWNER typebot;
+GRANT ALL PRIVILEGES ON DATABASE typebot TO typebot;
