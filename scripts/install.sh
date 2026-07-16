@@ -49,11 +49,11 @@ step() {
   echo
 }
 
-info()  { echo -e "  ${C_DIM}$1${C_RESET}"; }
-ok()    { echo -e "  ${C_GREEN}✔${C_RESET} $1"; }
-warn()  { echo -e "  ${C_YELLOW}⚠${C_RESET} $1"; }
-err()   { echo -e "  ${C_RED}✘${C_RESET} $1"; }
-guide() { echo -e "  ${C_DIM}→ $1${C_RESET}"; }
+info()  { echo -e "  ${C_DIM}$1${C_RESET}" >&2; }
+ok()    { echo -e "  ${C_GREEN}✔${C_RESET} $1" >&2; }
+warn()  { echo -e "  ${C_YELLOW}⚠${C_RESET} $1" >&2; }
+err()   { echo -e "  ${C_RED}✘${C_RESET} $1" >&2; }
+guide() { echo -e "  ${C_DIM}→ $1${C_RESET}" >&2; }
 
 pause() {
   echo
