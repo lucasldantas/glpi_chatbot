@@ -470,6 +470,13 @@ bring_up_infra() {
   done
   ok "Postgres e Redis prontos."
 
+  info "Sincronizando senhas do banco de dados (evita falhas se o volume já existir)..."
+  docker compose exec -T postgres psql -U postgres -c "ALTER USER chatwoot WITH PASSWORD '${CHATWOOT_DB_PASSWORD}';" >/dev/null 2>&1 || true
+  docker compose exec -T postgres psql -U postgres -c "ALTER USER typebot WITH PASSWORD '${TYPEBOT_DB_PASSWORD}';" >/dev/null 2>&1 || true
+  if [ "$PROVIDER" = "evolution" ]; then
+    docker compose exec -T postgres psql -U postgres -c "ALTER USER evolution WITH PASSWORD '${EVOLUTION_DB_PASSWORD}';" >/dev/null 2>&1 || true
+  fi
+
   info "Aguardando Chatwoot inicializar..."
   if wait_for_any_response "http://localhost:3001" 60; then
     ok "Chatwoot no ar."
